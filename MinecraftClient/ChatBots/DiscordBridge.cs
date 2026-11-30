@@ -38,6 +38,19 @@ namespace MinecraftClient.ChatBots
         private BridgeDirection bridgeDirection = BridgeDirection.Both;
 
         private readonly ConcurrentQueue<string> aggregationBuffer = new();
+        private readonly object balanceRequestLock = new();
+        private DateTime balanceRequestExpiresAt = DateTime.MinValue;
+        private static readonly TimeSpan BalanceResponseTimeout = TimeSpan.FromSeconds(15);
+
+        // Matches "/balance" or "/bal", with or without the MCC "send" command in front of it.
+        // This covers both ".send /balance" (internal command path) and a plain "/balance" message.
+        private static readonly Regex BalanceCommandRegex =
+            new(@"^(?:send\s+)?/(?:balance|bal)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        // Matches server replies such as "Your money balance: $1,234" or "Your money balance is: 1234".
+        // The value only has to contain a digit, so formats like "$1.5k" or "2,000,000" are accepted.
+        private static readonly Regex BalanceResponseRegex =
+            new(@"\byour\s+money\s+balance\b\s*(?:is)?\s*:?\s*\S*\d\S*", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private Timer? aggregationTimer;
 
         public static Configs Config = new();
@@ -246,6 +259,13 @@ namespace MinecraftClient.ChatBots
             if (string.IsNullOrEmpty(text))
                 return;
 
+            // Reply to a balance request that was started from Discord: forward it straight away.
+            if (TryConsumeBalanceResponse(text))
+            {
+                SendMessage(GetDiscordText(text));
+                return;
+            }
+
             string message = "";
             string username = "";
             bool teleportRequest = false;
@@ -287,6 +307,56 @@ namespace MinecraftClient.ChatBots
                 aggregationBuffer.Enqueue(discordText);
             else
                 SendMessage(discordText);
+        }
+
+        /// <summary>
+        /// Returns true if the Discord message is a balance request (/balance or /bal),
+        /// optionally wrapped in the MCC "send" command.
+        /// </summary>
+        private static bool IsBalanceCommand(string message)
+        {
+            return BalanceCommandRegex.IsMatch(message.Trim());
+        }
+
+        /// <summary>
+        /// Starts a short window in which the next "Your money balance" line from the server
+        /// is forwarded to Discord. Must be called BEFORE the request is sent to the server.
+        /// </summary>
+        private void ExpectBalanceResponse()
+        {
+            lock (balanceRequestLock)
+            {
+                balanceRequestExpiresAt = DateTime.UtcNow + BalanceResponseTimeout;
+            }
+        }
+
+        /// <summary>
+        /// Returns true (and closes the window) if the text is the server's reply to a pending balance request.
+        /// Lines written by players are ignored so nobody can fake a balance reply.
+        /// </summary>
+        private bool TryConsumeBalanceResponse(string text)
+        {
+            lock (balanceRequestLock)
+            {
+                if (balanceRequestExpiresAt == DateTime.MinValue)
+                    return false;
+
+                if (DateTime.UtcNow >= balanceRequestExpiresAt)
+                {
+                    balanceRequestExpiresAt = DateTime.MinValue;
+                    return false;
+                }
+
+                if (!BalanceResponseRegex.IsMatch(text))
+                    return false;
+
+                string message = "", username = "";
+                if (IsPrivateMessage(text, ref message, ref username) || IsChatMessage(text, ref message, ref username))
+                    return false;
+
+                balanceRequestExpiresAt = DateTime.MinValue;
+                return true;
+            }
         }
 
         /// <summary>
@@ -486,6 +556,10 @@ namespace MinecraftClient.ChatBots
                         message = message[1..];
                         await e.Message.CreateReactionAsync(DiscordEmoji.FromName(discordBotClient, ":gear:"));
 
+                        // ".send /balance" -> listen for the server's balance reply before the request goes out
+                        if (IsBalanceCommand(message))
+                            ExpectBalanceResponse();
+
                         CmdResult result = new();
                         PerformInternalCommand(message, ref result);
 
@@ -493,7 +567,13 @@ namespace MinecraftClient.ChatBots
                         await e.Message.CreateReactionAsync(DiscordEmoji.FromName(discordBotClient, ":white_check_mark:"));
                         await e.Message.RespondAsync($"{Translations.bot_DiscordBridge_command_executed}:\n```{result}```");
                     }
-                    else SendText(message);
+                    else
+                    {
+                        if (IsBalanceCommand(message))
+                            ExpectBalanceResponse();
+
+                        SendText(message);
+                    }
                 };
 
                 discordBotClient.ComponentInteractionCreated += async (s, e) =>
